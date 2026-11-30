@@ -279,6 +279,130 @@ def test_anthropic_uses_output_config_and_versioned_research_tool() -> None:
     assert result.value.citations[0]["url"] == "https://source.test"
 
 
+BOUNDED_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["sections"],
+    "properties": {
+        "sections": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 3,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["title", "seconds"],
+                "properties": {
+                    "title": {"type": "string", "minLength": 3, "maxLength": 20},
+                    "seconds": {"type": "integer", "minimum": 8},
+                },
+            },
+        }
+    },
+}
+
+
+def anthropic_text(text: str, *, message_id: str = "msg_1") -> HttpResponse:
+    return response(
+        {
+            "id": message_id,
+            "model": "claude-sonnet-5-5",
+            "content": [{"type": "text", "text": text}],
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        }
+    )
+
+
+VALID_SECTIONS = '{"sections":[{"title":"Intro","seconds":10},{"title":"Recap","seconds":9}]}'
+
+
+def test_anthropic_omits_temperature_for_claude_5_models_only() -> None:
+    transport = FakeTransport(anthropic_text('{"answer":"a"}'), anthropic_text('{"answer":"b"}'))
+    adapter = AnthropicMessagesAdapter(transport)
+    adapter.invoke(
+        TextRequest("Q", "claude-sonnet-5-5", json_schema=SCHEMA, temperature=0.35),
+        context("anthropic"),
+    )
+    adapter.invoke(
+        TextRequest("Q", "claude-sonnet-4-5", json_schema=SCHEMA, temperature=0.35),
+        context("anthropic"),
+    )
+    first, second = (request.json_body for request in transport.requests)
+    assert first is not None and "temperature" not in first
+    assert second is not None and second["temperature"] == 0.35
+
+
+def test_anthropic_moves_schema_bounds_into_descriptions() -> None:
+    transport = FakeTransport(anthropic_text(VALID_SECTIONS))
+    result = AnthropicMessagesAdapter(transport).invoke(
+        TextRequest("Outline", "claude-sonnet-5-5", json_schema=BOUNDED_SCHEMA),
+        context("anthropic"),
+    )
+    body = transport.requests[0].json_body
+    assert body is not None
+    sent = body["output_config"]["format"]["schema"]
+    sections = sent["properties"]["sections"]
+    item = sections["items"]["properties"]
+    assert "minItems" not in sections and "maxItems" not in sections
+    assert sections["description"] == "Return between 2 and 3 items."
+    assert "minLength" not in item["title"] and "maxLength" not in item["title"]
+    assert item["title"]["description"] == "Use between 3 and 20 characters."
+    assert "minimum" not in item["seconds"]
+    assert item["seconds"]["description"] == "Use a value of at least 8."
+    assert sent["additionalProperties"] is False
+    # The caller's schema is untouched and still enforced locally.
+    assert BOUNDED_SCHEMA["properties"]["sections"]["minItems"] == 2
+    assert result.value.parsed["sections"][0]["title"] == "Intro"
+
+
+def test_anthropic_regenerates_once_when_a_local_bound_is_violated() -> None:
+    too_short = '{"sections":[{"title":"Intro","seconds":10}]}'
+    transport = FakeTransport(
+        anthropic_text(too_short, message_id="msg_1"),
+        anthropic_text(VALID_SECTIONS, message_id="msg_2"),
+    )
+    result = AnthropicMessagesAdapter(transport).invoke(
+        TextRequest("Outline", "claude-sonnet-5-5", json_schema=BOUNDED_SCHEMA),
+        context("anthropic"),
+    )
+    assert len(transport.requests) == 2
+    repair_body = transport.requests[1].json_body
+    assert repair_body is not None
+    assert '"keyword": "minItems"' in repair_body["messages"][0]["content"]
+    assert result.correction_attempts == 1
+    assert result.usage.units["input_tokens"] == 20
+    assert result.value.parsed["sections"][1]["title"] == "Recap"
+
+
+def test_anthropic_second_bound_violation_is_terminal() -> None:
+    too_short = '{"sections":[{"title":"Intro","seconds":10}]}'
+    transport = FakeTransport(anthropic_text(too_short), anthropic_text(too_short))
+    with pytest.raises(ProviderFailure) as raised:
+        AnthropicMessagesAdapter(transport).invoke(
+            TextRequest("Outline", "claude-sonnet-5-5", json_schema=BOUNDED_SCHEMA),
+            context("anthropic"),
+        )
+    assert raised.value.code is FailureCode.MALFORMED_RESPONSE
+    assert raised.value.details["schemaKeyword"] == "minItems"
+    assert len(transport.requests) == 2
+
+
+def test_anthropic_does_not_repair_when_corrections_are_disabled() -> None:
+    too_short = '{"sections":[{"title":"Intro","seconds":10}]}'
+    transport = FakeTransport(anthropic_text(too_short))
+    with pytest.raises(ProviderFailure):
+        AnthropicMessagesAdapter(transport).invoke(
+            TextRequest(
+                "Outline",
+                "claude-sonnet-5-5",
+                json_schema=BOUNDED_SCHEMA,
+                max_correction_attempts=0,
+            ),
+            context("anthropic"),
+        )
+    assert len(transport.requests) == 1
+
+
 def test_gemini_3_research_combines_search_with_structured_output() -> None:
     transport = FakeTransport(
         response(

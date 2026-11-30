@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -300,11 +301,14 @@ class AnthropicMessagesAdapter(BaseLLMAdapter):
         }
         if request.system:
             body["system"] = request.system
-        if request.temperature is not None:
+        if request.temperature is not None and anthropic_model_accepts_temperature(request.model):
             body["temperature"] = request.temperature
         if request.json_schema is not None:
             body["output_config"] = {
-                "format": {"type": "json_schema", "schema": request.json_schema}
+                "format": {
+                    "type": "json_schema",
+                    "schema": anthropic_structured_schema(request.json_schema),
+                }
             }
         if request.research:
             tool: dict[str, Any] = {
@@ -360,17 +364,137 @@ class AnthropicMessagesAdapter(BaseLLMAdapter):
             _string(payload.get("id")),
             extra=extra,
         )
+        try:
+            parsed = _parse_anthropic_structured(text, request, self.descriptor.provider_id)
+        except ProviderFailure as failure:
+            from .openai_compatible_structured import _usage_details
+
+            failure.request_id = failure.request_id or _string(payload.get("id"))
+            failure.details = {
+                **failure.details,
+                "providerInvocationAttempted": True,
+                "billableUsage": _usage_details(result_usage),
+            }
+            raise
         return ProviderResult(
             self.descriptor.provider_id,
             _string(payload.get("model")) or request.model,
-            TextOutput(
-                text,
-                _parse_structured(text, request, self.descriptor.provider_id),
-                tuple(_collect_citations(payload)),
-            ),
+            TextOutput(text, parsed, tuple(_collect_citations(payload))),
             result_usage,
             _string(payload.get("id")),
         )
+
+    def invoke(
+        self, request: ProviderRequest, context: RequestContext
+    ) -> ProviderResult[TextOutput]:
+        """Allow one complete regeneration when a locally enforced schema bound fails.
+
+        Anthropic structured output cannot carry length or numeric bounds, so
+        those are checked after receipt. HTTP failures, structural failures and a
+        second invalid response remain terminal.
+        """
+
+        try:
+            return super().invoke(request, context)
+        except ProviderFailure as first_failure:
+            if not (
+                isinstance(request, TextRequest)
+                and _repairable_anthropic_bounds_failure(request, first_failure)
+            ):
+                raise
+            from .openai_compatible_structured import (
+                _combined_usage,
+                _groq_bounds_repair_request,
+                _usage_from_failure,
+            )
+
+            repaired = super().invoke(
+                _groq_bounds_repair_request(request, first_failure),
+                replace(context, idempotency_key=f"{context.idempotency_key}:schema-repair-1"),
+            )
+            return replace(
+                repaired,
+                usage=_combined_usage(_usage_from_failure(first_failure), repaired.usage),
+                correction_attempts=1,
+            )
+
+    generate = invoke
+
+
+_ANTHROPIC_LOCALLY_ENFORCED_SCHEMA_KEYS = frozenset(
+    {"maxItems", "maxLength", "maximum", "minItems", "minLength", "minimum"}
+)
+_ANTHROPIC_MODEL_FAMILY = re.compile(r"^claude-[a-z]+-(\d+)(?:[-.@]|$)")
+
+
+def anthropic_model_accepts_temperature(model: str) -> bool:
+    """Claude 5-generation models reject ``temperature``; earlier models accept it."""
+
+    match = _ANTHROPIC_MODEL_FAMILY.match(model)
+    return match is None or int(match.group(1)) < 5
+
+
+def anthropic_structured_schema(value: Any) -> Any:
+    """Project a JSON Schema onto the subset Anthropic structured output accepts.
+
+    The Messages API rejects numeric and length bounds with HTTP 400. They are
+    restated in ``description`` as guidance, and the full schema is enforced
+    locally on the response by ``_parse_anthropic_structured``.
+    """
+
+    from .openai_compatible_structured import _constraint_description
+
+    if isinstance(value, list):
+        return [anthropic_structured_schema(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    projected: dict[str, Any] = {}
+    for key, child in value.items():
+        if key in _ANTHROPIC_LOCALLY_ENFORCED_SCHEMA_KEYS:
+            continue
+        if key in {"properties", "$defs"} and isinstance(child, dict):
+            projected[key] = {
+                name: anthropic_structured_schema(schema) for name, schema in child.items()
+            }
+        else:
+            projected[key] = anthropic_structured_schema(child)
+    note = _constraint_description(value)
+    if note:
+        existing = projected.get("description")
+        projected["description"] = (
+            f"{existing.rstrip()} {note}" if isinstance(existing, str) else note
+        )
+    return projected
+
+
+def _repairable_anthropic_bounds_failure(request: TextRequest, failure: ProviderFailure) -> bool:
+    path = failure.details.get("schemaPath")
+    return (
+        request.json_schema is not None
+        and request.max_correction_attempts > 0
+        and failure.code is FailureCode.MALFORMED_RESPONSE
+        and failure.details.get("schemaKeyword") in _ANTHROPIC_LOCALLY_ENFORCED_SCHEMA_KEYS
+        and isinstance(path, str)
+        and 1 <= len(path) <= 256
+    )
+
+
+def _parse_anthropic_structured(text: str, request: TextRequest, provider_id: str) -> Any | None:
+    parsed = _parse_structured(text, request, provider_id)
+    if request.json_schema is None:
+        return parsed
+    from .openai_compatible_structured import _SchemaViolation, _validate_schema_subset
+
+    try:
+        _validate_schema_subset(parsed, request.json_schema)
+    except _SchemaViolation as exc:
+        raise ProviderFailure(
+            FailureCode.MALFORMED_RESPONSE,
+            "Structured-output provider returned JSON outside the requested schema",
+            provider_id=provider_id,
+            details={"schemaKeyword": exc.keyword, "schemaPath": exc.path},
+        ) from exc
+    return parsed
 
 
 class GeminiGenerateContentAdapter(BaseLLMAdapter):
